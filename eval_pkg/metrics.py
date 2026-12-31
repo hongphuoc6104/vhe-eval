@@ -14,8 +14,8 @@ def gaussian_blur(t, sigma):
     k = k / k.sum()
     c = t.shape[1]
     mode = "reflect" if (t.shape[-2] > r and t.shape[-1] > r) else "replicate"
-    t = F.conv2d(F.pad(t, (r, r, 0, 0), mode=mode), k.view(1, 1, 1, -1).expand(c, 1, 1, -1), groups=c)
-    return F.conv2d(F.pad(t, (0, 0, r, r), mode=mode), k.view(1, 1, -1, 1).expand(c, 1, -1, 1), groups=c)
+    t = F.conv2d(F.pad(t, (r, r, 0, 0), mode=mode), k.view(1, 1, 1, -1).repeat(c, 1, 1, 1), groups=c)
+    return F.conv2d(F.pad(t, (0, 0, r, r), mode=mode), k.view(1, 1, -1, 1).repeat(c, 1, 1, 1), groups=c)
 
 
 def hem_channel(y, inv_m):
@@ -56,7 +56,7 @@ def compute_stability(g, tho_u8, device, bs=8, border=24):
     with torch.no_grad():
         for i in range(0, len(tho_u8), bs):
             batch_u8 = np.stack(tho_u8[i : i + bs], axis=0)
-            x_cpu = (torch.from_numpy(batch_u8).float() / 127.5 - 1.0).permute(0, 3, 1, 2)
+            x_cpu = (torch.from_numpy(batch_u8).float() / 127.5 - 1.0).permute(0, 3, 1, 2).contiguous()
             nz_cpu = torch.randn(x_cpu.shape, generator=gen_rng, dtype=torch.float32) * (4.0 / 127.5)
             x = x_cpu.to(device)
             nz = nz_cpu.to(device)

@@ -32,7 +32,7 @@ from eval_pkg.io_utils import (
     verify_env_packages,
     write_json,
 )
-from eval_pkg.metrics import compute_stability, kid_bootstrap_ci
+from eval_pkg.metrics import compute_stability, gaussian_blur, kid_bootstrap_ci
 from eval_pkg.photometry import compute_photometry_summary, per_crop_photometry_and_he
 from eval_pkg.scoring import score_test_fold
 from eval_pkg.selection import record_fixed_selection, record_val_selection, score_val_fold
@@ -43,6 +43,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def _resolve_folds_arg(folds_arg):
     return Path(folds_arg) if folds_arg else (REPO_ROOT / "folds_public.json")
+
+
+PARITY_LIMIT = 1e-3
+
+
+def relative_gap(got, want):
+    a = got.detach().numpy().astype(np.float64)
+    b = want.detach().numpy().astype(np.float64)
+    return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-12))
 
 
 def verify_env_main(argv=None):
@@ -78,6 +87,14 @@ def verify_env_main(argv=None):
                     y = g(x)
                 if y.shape != x.shape or not bool(torch.isfinite(y).all()):
                     raise EvalRefusedError(f"synthetic forward failed for {arch}")
+                if dev.type != "cpu":
+                    gap = relative_gap(y.cpu(), g.cpu()(x.cpu()))
+                    if not gap <= PARITY_LIMIT:
+                        raise EvalRefusedError(f"{arch} generator differs from CPU: {gap:.1e}")
+            smooth = gaussian_blur(x, 1.2)
+            gap = relative_gap(smooth.cpu(), gaussian_blur(x.cpu(), 1.2))
+            if not gap <= PARITY_LIMIT:
+                raise EvalRefusedError(f"blur differs from CPU: {gap:.1e}")
             imgs = [rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8) for _ in range(4)]
             g_small = build_generator("cut").float().to(dev).eval()
             stab, _ = compute_stability(g_small, imgs, device=dev, bs=2, border=4)
@@ -99,6 +116,14 @@ def verify_env_main(argv=None):
             weights_status = "skipped"
         else:
             p = ensure_phikon_weights(args.weights_dir, allow_download=True)
+            for name in ("phikon_v2", "inception_v3") if dev.type != "cpu" else ():
+                sample = torch.rand(2, 3, CROP_SIZE, CROP_SIZE, generator=torch.Generator().manual_seed(SEED))
+                on_cpu = load_feature_extractor(name, torch.device("cpu"), args.weights_dir)(sample)
+                on_dev = load_feature_extractor(name, dev, args.weights_dir)(sample.to(dev))
+                gap = relative_gap(on_dev, on_cpu)
+                if not gap <= PARITY_LIMIT:
+                    raise EvalRefusedError(f"{name} features differ from CPU: {gap:.1e}")
+                print(f"{name}: max diff vs CPU {gap:.1e}")
             weights_status = f"verified:{p.name}"
             print("[4/4] weights check: OK")
 

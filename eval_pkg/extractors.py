@@ -13,6 +13,7 @@ from eval_pkg.constants import (
     EvalRefusedError,
 )
 from eval_pkg.io_utils import sha256_file, write_bytes_atomic
+from eval_pkg.linear import SafeLinear
 
 
 def ensure_phikon_weights(weights_dir, allow_download=True):
@@ -76,9 +77,9 @@ class _Dinov2Embeddings(nn.Module):
 class _Dinov2SelfAttention(nn.Module):
     def __init__(self):
         super().__init__()
-        self.query = nn.Linear(1024, 1024)
-        self.key = nn.Linear(1024, 1024)
-        self.value = nn.Linear(1024, 1024)
+        self.query = SafeLinear(1024, 1024)
+        self.key = SafeLinear(1024, 1024)
+        self.value = SafeLinear(1024, 1024)
 
     def forward(self, x):
         b, n, _ = x.shape
@@ -92,7 +93,7 @@ class _Dinov2SelfAttention(nn.Module):
 class _Dinov2SelfOutput(nn.Module):
     def __init__(self):
         super().__init__()
-        self.dense = nn.Linear(1024, 1024)
+        self.dense = SafeLinear(1024, 1024)
 
     def forward(self, x):
         return self.dense(x)
@@ -120,8 +121,8 @@ class _Dinov2LayerScale(nn.Module):
 class _Dinov2MLP(nn.Module):
     def __init__(self):
         super().__init__()
-        self.fc1 = nn.Linear(1024, 4096)
-        self.fc2 = nn.Linear(4096, 1024)
+        self.fc1 = SafeLinear(1024, 4096)
+        self.fc2 = SafeLinear(4096, 1024)
 
     def forward(self, x):
         return self.fc2(F.gelu(self.fc1(x), approximate="none"))
