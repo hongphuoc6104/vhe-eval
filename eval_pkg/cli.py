@@ -123,7 +123,6 @@ def verify_env_main(argv=None):
                 gap = relative_gap(on_dev, on_cpu)
                 if not gap <= PARITY_LIMIT:
                     raise EvalRefusedError(f"{name} features differ from CPU: {gap:.1e}")
-                print(f"{name}: max diff vs CPU {gap:.1e}")
             weights_status = f"verified:{p.name}"
             print("[4/4] weights check: OK")
 
