@@ -8,6 +8,7 @@ import torch
 from eval_pkg.comparison import package_eval_results, write_comparison
 from eval_pkg.constants import (
     CROP_SIZE,
+    FIXED_FAMILIES,
     MODEL_FAMILIES,
     NUM_FOLDS,
     SEED,
@@ -195,7 +196,7 @@ def select_val_main(argv=None):
             allow_version_mismatch=args.allow_version_mismatch,
         )
         sel_dir = out_root / "selections"
-        if args.family in ("proposed_stage1", "proposed_full"):
+        if args.family in FIXED_FAMILIES:
             rec, dest = record_fixed_selection(args.fold, args.family, prov, leak_cert, sel_dir)
         elif args.val_scores:
             rec, dest = record_val_selection(args.fold, args.family, args.val_scores, prov, leak_cert, sel_dir)
@@ -367,7 +368,7 @@ def evaluate_all_main(argv=None):
             cert, cert_sha = certs[fold]
             for fam in families:
                 prov = provs[(fold, fam)]
-                if fam in ("proposed_stage1", "proposed_full"):
+                if fam in FIXED_FAMILIES:
                     sel, sel_path = record_fixed_selection(fold, fam, prov, cert, sel_dir)
                 else:
                     sel, sel_path = score_val_fold(

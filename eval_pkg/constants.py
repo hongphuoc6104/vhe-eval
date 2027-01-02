@@ -23,6 +23,14 @@ MODEL_FAMILIES = {
         "fixed_step": 2000,
         "prefix": "propf",
     },
+    "proposed_match": {
+        "package": "vhe-proposed",
+        "manifest_family": "proposed",
+        "arch": "proposed",
+        "fixed_rel": "step3_match/gen_002000.pt",
+        "fixed_step": 2000,
+        "prefix": "propm",
+    },
     "cut_matched": {
         "package": "vhe-cut",
         "manifest_family": "cut",
@@ -55,12 +63,18 @@ FAMILY_ORDER = (
     BASELINE_KEY,
     "proposed_stage1",
     "proposed_full",
+    "proposed_match",
     "cut_matched",
     "cyclegan_matched",
     "gcgan_matched",
 )
 
 PRIORITY_PAIRS = (
+    ("proposed_match", "proposed_full"),
+    ("proposed_match", "cut_matched"),
+    ("proposed_match", "cyclegan_matched"),
+    ("proposed_match", "gcgan_matched"),
+    ("proposed_match", "proposed_stage1"),
     ("proposed_full", "cut_matched"),
     ("proposed_full", "cyclegan_matched"),
     ("proposed_full", "gcgan_matched"),
@@ -91,6 +105,7 @@ SELECTION_RULE = "lowest_val_kid_among_8_tie_higher_step_then_ema"
 FIXED_RULES = {
     "proposed_stage1": "fixed_step2_start_5000",
     "proposed_full": "fixed_step3_cons_2000",
+    "proposed_match": "fixed_step3_match_2000",
 }
 
 PHIKON_REPO_ID = "owkin/phikon-v2"

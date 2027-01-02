@@ -1,4 +1,5 @@
 import ast
+import contextlib
 import functools
 import io
 import json
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import tokenize
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
@@ -18,11 +20,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from eval_pkg import cli as CLI
 from eval_pkg import comparison as CP
 from eval_pkg import constants as K
+from eval_pkg import detector_audit as DA
 from eval_pkg import generators as GEN
 from eval_pkg import integrity as INT
 from eval_pkg import io_utils as IO
+from eval_pkg import match_critic as MC
 from eval_pkg import metrics as MT
 from eval_pkg import photometry as PH
 from eval_pkg import scoring as SC
@@ -195,7 +200,7 @@ def _write_synthetic_fold_bank(data_dir, fold, folds_data, crop=32):
     return fdir
 
 
-def _build_bundle_archive(arc_path, pkg, fam, fold, data_sha, code_sha, train_env):
+def _build_bundle_archive(arc_path, pkg, fam, fold, data_sha, code_sha, train_env, include_match=True):
     files_data = {}
     proto = {"fold": fold, "seed": K.SEED + fold, "crop": 384, "total_steps": 10}
     manifest = _make_manifest(pkg, fam, fold, data_sha, code_sha, proto, train_env)
@@ -214,6 +219,8 @@ def _build_bundle_archive(arc_path, pkg, fam, fold, data_sha, code_sha, train_en
     if pkg == "vhe-proposed":
         files_data[f"fold_{fold}/step2_start/gen_005000.pt"] = b"ckpt_stage1_unique"
         files_data[f"fold_{fold}/step3_cons/gen_002000.pt"] = b"ckpt_full_unique"
+        if include_match:
+            files_data[f"fold_{fold}/step3_match/gen_002000.pt"] = b"ckpt_match_unique"
     else:
         for step in K.MATCHED_STEPS:
             for kind in K.CKPT_KINDS:
@@ -687,6 +694,12 @@ class TestEvalSuite(unittest.TestCase):
             self.assertEqual(report["families"]["proposed_full"]["outside_legacy_32"]["pooled"]["n_patients_he"], 28)
             self.assertEqual(report["families"]["proposed_full"]["outside_legacy_32"]["pooled"]["n_patients_both"], 26)
             self.assertIn("proposed_full_minus_cut_matched", report["pairwise_diffs"])
+            self.assertIn("proposed_match_minus_proposed_full", report["pairwise_diffs"])
+            pair_keys = list(report["pairwise_diffs"].keys())
+            self.assertLess(
+                pair_keys.index("proposed_match_minus_proposed_full"),
+                pair_keys.index("proposed_match_minus_cut_matched"),
+            )
 
             fdata = CP.load_test_results(out_dir / "test_scores", info)
             for key, bad_val in (
@@ -712,6 +725,481 @@ class TestEvalSuite(unittest.TestCase):
                 names = tf.getnames()
             self.assertFalse(any(n.endswith((".png", ".pt", ".npy", ".webp", ".webps")) for n in names))
             self.assertIn("comparison/comparison.json", names)
+
+    def test_proposed_match_family_wiring_and_old_run_refusal(self):
+        info = K.MODEL_FAMILIES["proposed_match"]
+        self.assertEqual(info["package"], "vhe-proposed")
+        self.assertEqual(info["manifest_family"], "proposed")
+        self.assertEqual(info["arch"], "proposed")
+        self.assertEqual(info["fixed_rel"], "step3_match/gen_002000.pt")
+        self.assertEqual(info["fixed_step"], 2000)
+        self.assertEqual(info["prefix"], "propm")
+        self.assertEqual(K.FIXED_FAMILIES, ("proposed_stage1", "proposed_full", "proposed_match"))
+        self.assertEqual(K.FIXED_RULES["proposed_match"], "fixed_step3_match_2000")
+        idx_full = K.FAMILY_ORDER.index("proposed_full")
+        self.assertEqual(K.FAMILY_ORDER[idx_full + 1], "proposed_match")
+
+        match_pairs = [p for p in K.PRIORITY_PAIRS if "proposed_match" in p]
+        self.assertEqual(
+            match_pairs[:4],
+            [
+                ("proposed_match", "proposed_full"),
+                ("proposed_match", "cut_matched"),
+                ("proposed_match", "cyclegan_matched"),
+                ("proposed_match", "gcgan_matched"),
+            ],
+        )
+        for old_pair in (
+            ("proposed_full", "cut_matched"),
+            ("proposed_full", "cyclegan_matched"),
+            ("proposed_full", "gcgan_matched"),
+            ("proposed_full", "proposed_stage1"),
+            ("proposed_stage1", "cut_matched"),
+            ("proposed_stage1", "cyclegan_matched"),
+            ("proposed_stage1", "gcgan_matched"),
+            ("cut_matched", "cyclegan_matched"),
+            ("cut_matched", "gcgan_matched"),
+            ("cyclegan_matched", "gcgan_matched"),
+        ):
+            self.assertIn(old_pair, K.PRIORITY_PAIRS)
+
+        self.assertIn("proposed_match", CLI._parse_families(None))
+        self.assertEqual(CLI._parse_families(["proposed_match"]), ["proposed_match"])
+
+        folds_path = REPO_ROOT / "folds_public.json"
+        folds_data = IO.read_json(folds_path)
+        env = _env_dict(dev="cuda", name="NVIDIA A100", prec="float32", torch_v="2.14.1")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "vhe-data"
+            _write_synthetic_fold_bank(data_dir, 0, folds_data, crop=32)
+            cert = INT.verify_fold_data(data_dir, 0, folds_path, expected_crop=32)
+
+            bdir_new = root / "bundles_new"
+            _build_bundle_archive(
+                bdir_new / "vhe-proposed_fold0_results.tar.gz",
+                "vhe-proposed",
+                "proposed",
+                0,
+                cert["data_sha256"],
+                "a" * 64,
+                env,
+                include_match=True,
+            )
+            out_new = root / "out_new"
+            with mock.patch.object(CLI, "CROP_SIZE", 32):
+                buf_out = io.StringIO()
+                with contextlib.redirect_stdout(buf_out):
+                    rc = CLI.select_val_main(
+                        [
+                            "--fold",
+                            "0",
+                            "--family",
+                            "proposed_match",
+                            "--data-dir",
+                            str(data_dir),
+                            "--bundles-dir",
+                            str(bdir_new),
+                            "--out-dir",
+                            str(out_new),
+                            "--allow-cpu",
+                            "--skip-download",
+                            "--allow-version-mismatch",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                sel_doc = IO.read_json(out_new / "selections" / "selected_fold0_proposed_match.json")
+                self.assertEqual(sel_doc["rule"], "fixed_step3_match_2000")
+                self.assertEqual(sel_doc["checkpoint_name"], "step3_match/gen_002000.pt")
+                self.assertEqual(sel_doc["step"], 2000)
+
+                buf_err = io.StringIO()
+                with contextlib.redirect_stderr(buf_err):
+                    rc_score = CLI.score_test_main(
+                        [
+                            "--fold",
+                            "0",
+                            "--family",
+                            "proposed_match",
+                            "--data-dir",
+                            str(data_dir),
+                            "--out-dir",
+                            str(root / "empty_out"),
+                            "--allow-cpu",
+                            "--skip-download",
+                        ]
+                    )
+                self.assertEqual(rc_score, 2)
+                self.assertIn("missing selection record", buf_err.getvalue())
+
+            bdir_old = root / "bundles_old"
+            _build_bundle_archive(
+                bdir_old / "vhe-proposed_fold0_results.tar.gz",
+                "vhe-proposed",
+                "proposed",
+                0,
+                cert["data_sha256"],
+                "a" * 64,
+                env,
+                include_match=False,
+            )
+            run_old = INT.stage_bundle_archive(
+                bdir_old / "vhe-proposed_fold0_results.tar.gz",
+                root / "staged_old",
+                expected_package="vhe-proposed",
+                expected_fold=0,
+            )
+            with self.assertRaises(K.EvalRefusedError) as ctx:
+                INT.verify_run_provenance(run_old, "proposed_match", 0, expected_data_sha256=cert["data_sha256"])
+            msg = str(ctx.exception)
+            self.assertIn("step3_match/gen_002000.pt", msg)
+            self.assertIn("--families", msg)
+
+            for pkg, fam_key in (
+                ("vhe-cut", "cut_matched"),
+                ("vhe-cyclegan", "cyclegan_matched"),
+                ("vhe-gcgan", "gcgan_matched"),
+            ):
+                _build_bundle_archive(
+                    bdir_old / f"{pkg}_fold0_results.tar.gz",
+                    pkg,
+                    K.MODEL_FAMILIES[fam_key]["manifest_family"],
+                    0,
+                    cert["data_sha256"],
+                    "a" * 64,
+                    env,
+                )
+
+            with mock.patch.object(CLI, "CROP_SIZE", 32):
+                buf_err = io.StringIO()
+                with contextlib.redirect_stderr(buf_err):
+                    rc_old = CLI.evaluate_all_main(
+                        [
+                            "--data-dir",
+                            str(data_dir),
+                            "--bundles-dir",
+                            str(bdir_old),
+                            "--out-dir",
+                            str(root / "out_old"),
+                            "--fold-list",
+                            "0",
+                            "--allow-cpu",
+                            "--skip-download",
+                            "--allow-version-mismatch",
+                            "--no-bundle",
+                        ]
+                    )
+                self.assertEqual(rc_old, 2)
+                err_txt = buf_err.getvalue()
+                self.assertIn("REFUSED:", err_txt)
+                self.assertIn("step3_match", err_txt)
+                self.assertIn("proposed_match", err_txt)
+                self.assertIn("--families", err_txt)
+
+    def test_metrics_digest_excludes_audit_and_critic_modules(self):
+        pkg_dir = REPO_ROOT / "eval_pkg"
+        hashed = []
+        orig_sha = IO.sha256_file
+
+        def _spy_sha(path, *args, **kwargs):
+            hashed.append(Path(path).name)
+            return orig_sha(path, *args, **kwargs)
+
+        with mock.patch.object(IO, "sha256_file", side_effect=_spy_sha):
+            got = IO.metrics_code_digest()
+        self.assertNotIn("detector_audit.py", hashed)
+        self.assertNotIn("match_critic.py", hashed)
+        self.assertEqual(
+            set(hashed),
+            {"constants.py", "generators.py", "extractors.py", "photometry.py", "stats.py", "metrics.py"},
+        )
+        expected = IO.sha256_json({name: orig_sha(pkg_dir / name) for name in hashed})
+        self.assertEqual(got, expected)
+
+    def test_match_critic_architecture_and_source_repr(self):
+        critic = MC.MatchCritic().eval()
+        self.assertEqual(MC.count_parameters(critic), 987841)
+        src = torch.randn(1, 2, 384, 384, dtype=torch.float32)
+        out = torch.randn(1, 3, 384, 384, dtype=torch.float32)
+        with torch.no_grad():
+            logits = critic(src, out)
+        self.assertEqual(tuple(logits.shape), (1, 1, 48, 48))
+        self.assertEqual(logits.dtype, torch.float32)
+        self.assertTrue(bool(torch.isfinite(logits).all()))
+
+        tho = torch.linspace(-1.0, 1.0, steps=2 * 3 * 64 * 64, dtype=torch.float32).view(2, 3, 64, 64)
+        s_pos = MC.tho_source_repr(tho, sign=1.0)
+        s_neg = MC.tho_source_repr(tho, sign=-1.0)
+        self.assertEqual(tuple(s_pos.shape), (2, 2, 64, 64))
+        self.assertEqual(s_pos.dtype, torch.float32)
+        self.assertTrue(bool(torch.isfinite(s_pos).all()))
+        self.assertLess(float((s_pos + s_neg).abs().max().item()), 1e-6)
+        blank_zero = MC.source_repr(torch.zeros((1, 1, 64, 64), dtype=torch.float32))
+        self.assertEqual(float(blank_zero.abs().max().item()), 0.0)
+        blank_mid = MC.source_repr(torch.full((1, 1, 64, 64), 0.5, dtype=torch.float32))
+        self.assertLess(float(blank_mid.abs().max().item()), 1e-4)
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "critic_002000.pt"
+            torch.save(
+                {
+                    "critic": {k: v.detach().cpu() for k, v in critic.state_dict().items()},
+                    "step": 2000,
+                    "stage": "step3_match",
+                    "args": {"seed": K.SEED, "fold": 0},
+                },
+                str(ckpt),
+            )
+            loaded = MC.load_match_critic(ckpt, torch.device("cpu"))
+            s_small = torch.randn(1, 2, 64, 64, dtype=torch.float32)
+            o_small = torch.randn(1, 3, 64, 64, dtype=torch.float32)
+            with torch.no_grad():
+                diff = float((critic(s_small, o_small) - loaded(s_small, o_small)).abs().max().item())
+            self.assertEqual(diff, 0.0)
+
+            bad_state = {k: v.clone() for k, v in critic.state_dict().items()}
+            first_k = next(k for k, v in bad_state.items() if v.is_floating_point())
+            bad_state[first_k].fill_(float("nan"))
+            bad_p = Path(td) / "bad_critic.pt"
+            torch.save({"critic": bad_state}, str(bad_p))
+            with self.assertRaises(K.EvalRefusedError):
+                MC.load_match_critic(bad_p, torch.device("cpu"))
+
+    def test_auroc_and_ap_hand_computed_with_ties(self):
+        self.assertAlmostEqual(DA.weighted_auroc([0.1, 0.4, 0.35, 0.8], [0, 0, 1, 1]), 0.75, places=12)
+        self.assertAlmostEqual(DA.weighted_average_precision([0.1, 0.4, 0.35, 0.8], [0, 0, 1, 1]), 5.0 / 6.0, places=12)
+
+        scores_tie = [0.1, 0.5, 0.5, 0.5, 0.9]
+        labels_tie = [0, 1, 0, 1, 1]
+        self.assertAlmostEqual(DA.weighted_auroc(scores_tie, labels_tie), 5.0 / 6.0, places=12)
+        self.assertAlmostEqual(DA.weighted_average_precision(scores_tie, labels_tie), 5.0 / 6.0, places=12)
+
+        scores_w = [0.2, 0.5, 0.5, 0.8]
+        labels_w = [0, 1, 0, 1]
+        weights_w = [1.0, 2.0, 3.0, 1.0]
+        self.assertAlmostEqual(DA.weighted_auroc(scores_w, labels_w, weights_w), 0.75, places=12)
+        self.assertAlmostEqual(DA.weighted_average_precision(scores_w, labels_w, weights_w), 2.0 / 3.0, places=12)
+
+        self.assertAlmostEqual(DA.weighted_auroc([0.5, 0.5, 0.5, 0.5], [1, 0, 1, 0]), 0.5, places=12)
+        self.assertAlmostEqual(DA.weighted_average_precision([0.5, 0.5, 0.5, 0.5], [1, 0, 1, 0]), 0.5, places=12)
+        self.assertAlmostEqual(DA.weighted_auroc([0.1, 0.2, 0.8, 0.9], [0, 0, 1, 1]), 1.0, places=12)
+        self.assertAlmostEqual(DA.weighted_auroc([0.9, 0.8, 0.2, 0.1], [0, 0, 1, 1]), 0.0, places=12)
+        self.assertAlmostEqual(DA.weighted_average_precision([0.1, 0.2, 0.8, 0.9], [0, 0, 1, 1]), 1.0, places=12)
+
+        pids = np.asarray([0, 0, 1, 1], dtype=np.int32)
+        boot_m = DA._make_boot_multiplicity(2, 20, np.random.default_rng(7))
+        pt_auc, _ = DA._bootstrap_auroc(scores_w, labels_w, weights_w, pids, 2, boot_m)
+        pt_ap, _ = DA._bootstrap_ap(scores_w, labels_w, weights_w, pids, boot_m)
+        self.assertAlmostEqual(pt_auc, 0.75, places=12)
+        self.assertAlmostEqual(pt_ap, 2.0 / 3.0, places=12)
+
+        rng = np.random.default_rng(99)
+        s_rand = rng.integers(0, 5, size=50).astype(np.float64)
+        y_rand = rng.integers(0, 2, size=50).astype(np.int32)
+        order = np.argsort(s_rand, kind="mergesort")
+        s_ord = s_rand[order]
+        ranks = np.empty_like(s_ord, dtype=np.float64)
+        i = 0
+        while i < len(s_ord):
+            j = i + 1
+            while j < len(s_ord) and s_ord[j] == s_ord[i]:
+                j += 1
+            ranks[i:j] = 0.5 * (i + 1 + j)
+            i = j
+        y_ord = y_rand[order]
+        n_pos = int((y_ord == 1).sum())
+        n_neg = int((y_ord == 0).sum())
+        ref_auc = float((ranks[y_ord == 1].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+        self.assertAlmostEqual(DA.weighted_auroc(s_rand, y_rand), ref_auc, places=12)
+
+    def test_audit_edits_mask_locality_and_shams(self):
+        rng = np.random.default_rng(42)
+        yy, xx = np.meshgrid(np.arange(64, dtype=np.float32), np.arange(64, dtype=np.float32), indexing="ij")
+        base = np.stack(
+            [
+                (128.0 + 90.0 * np.sin(0.35 * yy + 0.2 * xx)),
+                (128.0 + 90.0 * np.cos(0.25 * yy - 0.3 * xx)),
+                (128.0 + 70.0 * np.sin(0.15 * yy + 0.45 * xx)),
+            ],
+            axis=-1,
+        )
+        img = np.clip(np.rint(base), 0.0, 255.0).astype(np.uint8)
+        donor = np.roll(img, shift=(17, 23), axis=(0, 1))
+        tissue = np.ones((64, 64), dtype=np.float32)
+
+        for name in DA.EDIT_TYPES:
+            fn = DA.EDIT_FUNCTIONS[name]
+            edited, alpha, support, labels = fn(img, rng, tissue_mask=tissue, sham=False)
+            self.assertEqual(edited.shape, img.shape)
+            self.assertEqual(edited.dtype, np.uint8)
+            self.assertTrue(np.array_equal(edited[~support], img[~support]), f"{name} modified unmasked pixels")
+            self.assertFalse(np.array_equal(edited[support], img[support]), f"{name} did not change masked pixels")
+            self.assertGreater(int(labels.sum()), 0)
+            self.assertLess(int(labels.sum()), labels.size)
+            self.assertTrue(bool(np.all(alpha[~support] == 0.0)))
+
+            sh_out, _, sh_sup, sh_lbl = fn(img, rng, tissue_mask=tissue, sham=True)
+            self.assertEqual(int(sh_lbl.sum()), 0, f"{name} sham must have label 0")
+            self.assertTrue(np.array_equal(sh_out[~sh_sup], img[~sh_sup]))
+            self.assertTrue(np.array_equal(sh_out, img))
+
+        sp_out, _, sp_sup, sp_lbl = DA.apply_splice_patch(img, donor, rng, tissue_mask=tissue)
+        self.assertTrue(np.array_equal(sp_out[~sp_sup], img[~sp_sup]))
+        self.assertFalse(np.array_equal(sp_out[sp_sup], img[sp_sup]))
+        self.assertGreater(int(sp_lbl.sum()), 0)
+        self.assertLess(int(sp_lbl.sum()), sp_lbl.size)
+
+        rendered = DA.render_source_variant(img, rng)
+        self.assertEqual(rendered.shape, (64, 64))
+        self.assertEqual(rendered.dtype, np.float32)
+        self.assertGreaterEqual(float(rendered.min()), 0.0)
+        self.assertLessEqual(float(rendered.max()), 1.0)
+        self.assertGreater(float(rendered.std()), 1e-4)
+
+    def test_audit_refuses_test_paths(self):
+        for bad in (
+            Path("/tmp/fold_0/10X_test"),
+            Path("/tmp/fold_0/10X_test/nested"),
+            Path("/tmp/fold_0/10x_test"),
+        ):
+            with self.assertRaises(K.EvalRefusedError):
+                DA.refuse_test_bank_path(bad)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            test_dir = root / "fold_0" / "10X_test"
+            test_dir.mkdir(parents=True)
+            link_dir = root / "val_alias"
+            link_dir.symlink_to(test_dir)
+            with self.assertRaises(K.EvalRefusedError):
+                DA.refuse_test_bank_path(link_dir)
+            buf_err = io.StringIO()
+            with contextlib.redirect_stderr(buf_err):
+                rc = DA.audit_critic_main(
+                    [
+                        "--critic",
+                        str(root / "c.pt"),
+                        "--generator",
+                        str(root / "g.pt"),
+                        "--bank",
+                        str(test_dir),
+                        "--out",
+                        str(root / "report.json"),
+                        "--allow-cpu",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("10X_test", buf_err.getvalue())
+
+    def test_audit_critic_end_to_end_cpu_synthetic(self):
+        rng = np.random.default_rng(1234)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bank_dir = root / "fold_0" / "10X_full"
+            bank_dir.mkdir(parents=True)
+            pids = [1, 1, 2, 2, 3, 3]
+            for dom in ("tho", "he"):
+                imgs = rng.integers(20, 235, size=(len(pids), 64, 64, 3), dtype=np.uint8)
+                np.save(str(bank_dir / f"val_{dom}.npy"), imgs)
+                recs = [
+                    {
+                        "patient_id": pid,
+                        "image_md5": f"0{dom[0]}{i:030d}"[:32],
+                        "crop_sha256": f"0{dom[0]}{i:062d}"[:64],
+                    }
+                    for i, pid in enumerate(pids)
+                ]
+                IO.write_json(bank_dir / f"val_{dom}_records.json", recs)
+
+            torch.manual_seed(7)
+            critic = MC.MatchCritic().eval()
+            gen = GEN.build_generator("proposed").eval()
+            critic_p = root / "step3_match" / "critic_002000.pt"
+            gen_p = root / "step3_match" / "gen_002000.pt"
+            critic_p.parent.mkdir(parents=True)
+            torch.save(
+                {
+                    "critic": {k: v.detach().cpu() for k, v in critic.state_dict().items()},
+                    "step": 2000,
+                    "stage": "step3_match",
+                    "args": {"seed": K.SEED, "fold": 0},
+                },
+                str(critic_p),
+            )
+            torch.save({"G_ema": {k: v.detach().cpu() for k, v in gen.state_dict().items()}}, str(gen_p))
+            out_p = root / "report.json"
+
+            buf_out = io.StringIO()
+            with contextlib.redirect_stdout(buf_out):
+                rc = DA.audit_critic_main(
+                    [
+                        "--critic",
+                        str(critic_p),
+                        "--generator",
+                        str(gen_p),
+                        "--bank",
+                        str(bank_dir),
+                        "--out",
+                        str(out_p),
+                        "--device",
+                        "cpu",
+                        "--allow-cpu",
+                        "--max-crops",
+                        "6",
+                        "--n-boot",
+                        "25",
+                        "--batch-size",
+                        "2",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_p.is_file())
+            self.assertIn("MatchCritic Independent Audit Summary", buf_out.getvalue())
+
+            rep = IO.read_json(out_p)
+            self.assertEqual(rep["schema"], DA.DETECTOR_AUDIT_SCHEMA)
+            self.assertIn("correspondence sensitivity", rep["scope_disclaimer"].lower())
+            self.assertIn("not biological correctness", rep["scope_disclaimer"].lower())
+            self.assertEqual(rep["cell_grid"], [8, 8])
+
+            def _assert_unit_ci(entry):
+                for k in ("value", "ci_low", "ci_high"):
+                    self.assertIsNotNone(entry[k])
+                    self.assertTrue(math.isfinite(entry[k]))
+                    self.assertGreaterEqual(entry[k], 0.0)
+                    self.assertLessEqual(entry[k], 1.0)
+                self.assertLessEqual(entry["ci_low"], entry["ci_high"])
+
+            def _assert_gap_ci(entry):
+                for k in ("value", "ci_low", "ci_high"):
+                    self.assertIsNotNone(entry[k])
+                    self.assertTrue(math.isfinite(entry[k]))
+                    self.assertGreaterEqual(entry[k], -1.0)
+                    self.assertLessEqual(entry[k], 1.0)
+                self.assertLessEqual(entry["ci_low"], entry["ci_high"])
+
+            he_blk = rep["real_he_edits"]
+            for name in DA.EDIT_TYPES:
+                row = he_blk["per_edit"][name]
+                for metric_key in ("cell_auroc", "cell_ap", "crop_auroc", "crop_ap", "sham_fpr_at_5pct_clean"):
+                    _assert_unit_ci(row[metric_key])
+            for key in ("mean_cell_auroc", "mean_cell_ap", "mean_crop_auroc", "mean_crop_ap", "sham_fpr_pooled_at_5pct_clean"):
+                _assert_unit_ci(he_blk[key])
+
+            tg_blk = rep["real_tho_generator"]
+            self.assertEqual(tg_blk["same_patient_wrong_source"]["n_pairs"], 6)
+            for key in ("crop_auroc", "crop_ap", "cell_auroc", "cell_ap"):
+                _assert_unit_ci(tg_blk["same_patient_wrong_source"][key])
+                _assert_unit_ci(tg_blk["splice_localisation"][key])
+
+            ua_blk = rep["unary_shortcut_audit"]
+            for key in ("mean_true_source_cell_auroc", "mean_other_patient_source_cell_auroc", "mean_blank_source_cell_auroc"):
+                _assert_unit_ci(ua_blk["real_he_edits"][key])
+            for key in ("mean_gap_vs_other_patient", "mean_gap_vs_blank"):
+                _assert_gap_ci(ua_blk["real_he_edits"][key])
+            for key in ("true_source_cell_auroc", "other_patient_source_cell_auroc", "blank_source_cell_auroc"):
+                _assert_unit_ci(ua_blk["generator_splice_localisation"][key])
+            for key in ("gap_vs_other_patient", "gap_vs_blank"):
+                _assert_gap_ci(ua_blk["generator_splice_localisation"][key])
 
     def test_repo_cleanliness(self):
         py_files = sorted(REPO_ROOT.rglob("*.py"))

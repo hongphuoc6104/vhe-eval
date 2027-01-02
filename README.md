@@ -17,7 +17,7 @@ Standalone, zero-extra-dependency evaluation suite for 5-fold cross-validation o
 
 ## Guarantees
 
-- **Strict validation-based selection**: Baseline families (`cut_matched`, `cyclegan_matched`, `gcgan_matched`) select 1 of 8 candidate checkpoints (`{10250, 20500, 30750, 41000} x {ema, raw}`) by lowest validation Phikon-v2 KID (tie-break: higher step, then `ema`). Proposed milestones are fixed (`step2_start/gen_005000.pt`, `step3_cons/gen_002000.pt`).
+- **Strict validation-based selection**: Baseline families (`cut_matched`, `cyclegan_matched`, `gcgan_matched`) select 1 of 8 candidate checkpoints (`{10250, 20500, 30750, 41000} x {ema, raw}`) by lowest validation Phikon-v2 KID (tie-break: higher step, then `ema`). Proposed milestones are fixed (`step2_start/gen_005000.pt` for `proposed_stage1`, `step3_cons/gen_002000.pt` for `proposed_full`, `step3_match/gen_002000.pt` for `proposed_match`).
 - **One-time test lock**: `score_test.py` atomically reserves and locks each `(fold, family)` in `scored_once_eval.json`; re-scoring a completed fold/model is refused.
 - **Leakage & provenance checks**: Verifies `10X_full/` and `10X_test/` against `folds_public.json` (neutral IDs `1..43`, zero cross-split overlap of `patient_id`, `image_md5`, or `crop_sha256`), validates SHA-256 manifests, and refuses comparison if `device_type`, `device_name`, `precision`, `torch_version`, or per-fold `data_sha256` differ across runs.
 - **Hardware safety**: All GPU forward passes run in `torch.float32`; all `float64` kernel, jackknife, Laplacian, and Beer-Lambert computations run in NumPy `np.float64` (never `float64` tensors on Apple MPS).
@@ -95,10 +95,11 @@ python evaluate_all.py --data-dir ../vhe-data --bundles-dir ./result_bundles --o
 
 ## Step-by-Step Commands
 
-1. **Select checkpoint on validation** (or record fixed milestone for `proposed_stage1` / `proposed_full`):
+1. **Select checkpoint on validation** (or record fixed milestone for `proposed_stage1` / `proposed_full` / `proposed_match`):
    ```bash
    python select_val.py --fold 0 --family cut_matched --data-dir ../vhe-data --repos-dir .. --out-dir ./eval_results
    python select_val.py --fold 0 --family proposed_full --data-dir ../vhe-data --repos-dir .. --out-dir ./eval_results
+   python select_val.py --fold 0 --family proposed_match --data-dir ../vhe-data --repos-dir .. --out-dir ./eval_results
    ```
 2. **Score held-out test set once**:
    ```bash
@@ -108,6 +109,11 @@ python evaluate_all.py --data-dir ../vhe-data --bundles-dir ./result_bundles --o
    ```bash
    python compare_models.py --results-dir ./eval_results/test_scores --folds folds_public.json --out-dir ./eval_results/comparison --bundle
    ```
+4. **Independent MatchCritic detector audit (validation bank only; refuses `10X_test` paths)**:
+   ```bash
+   python audit_critic.py --critic ../vhe-proposed/runs/fold_0/step3_match/critic_002000.pt --generator ../vhe-proposed/runs/fold_0/step3_match/gen_002000.pt --bank ../vhe-data/fold_0/10X_full --out ./eval_results/critic_audit_fold0.json
+   ```
+   Evaluates correspondence sensitivity (not biological correctness) using an independent weighted-gray/gamma/shading renderer, held-out edits (`elastic_warp`, `rotated_patch`, `region_blur_merge`) with matched shams, real-`tho` same-patient wrong-source and splice localisation, and a unary shortcut audit with patient-cluster bootstrap 95% CIs.
 
 ## Outputs
 
