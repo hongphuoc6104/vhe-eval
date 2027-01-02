@@ -896,6 +896,73 @@ class TestEvalSuite(unittest.TestCase):
                 self.assertIn("proposed_match", err_txt)
                 self.assertIn("--families", err_txt)
 
+                buf_old_ok = io.StringIO()
+                with contextlib.redirect_stdout(buf_old_ok):
+                    rc_old_full = CLI.select_val_main(
+                        [
+                            "--fold",
+                            "0",
+                            "--family",
+                            "proposed_full",
+                            "--data-dir",
+                            str(data_dir),
+                            "--bundles-dir",
+                            str(bdir_old),
+                            "--out-dir",
+                            str(root / "out_old_ok"),
+                            "--allow-cpu",
+                            "--skip-download",
+                            "--allow-version-mismatch",
+                        ]
+                    )
+                self.assertEqual(rc_old_full, 0)
+
+            real_dir = root / "real_digest_check"
+            real_dir.mkdir(parents=True)
+            fp_dummy = np.ones((4, 4), dtype=np.float32)
+            fi_dummy = np.ones((4, 4), dtype=np.float32)
+            pr_dummy = np.asarray([1, 1, 2, 2], dtype=np.int32)
+            SC._save_or_verify_real(
+                real_dir, 0, fp_dummy, fi_dummy, pr_dummy, [], {}, None, {"a": "1"}, "1" * 64
+            )
+            with self.assertRaises(K.EvalRefusedError):
+                SC._save_or_verify_real(
+                    real_dir, 0, fp_dummy, fi_dummy, pr_dummy, [], {}, None, {"a": "1"}, "2" * 64
+                )
+
+            mix_dir = root / "mix_digest" / "fold_0"
+            mix_dir.mkdir(parents=True)
+            r_json_n, r_json_p, r_npz_n, r_npz_p = SC._save_or_verify_real(
+                mix_dir, 0, fp_dummy, fi_dummy, pr_dummy, [], {}, None, {"a": "1"}, "1" * 64
+            )
+            r_json_sha = IO.sha256_file(r_json_p)
+            r_npz_sha = IO.sha256_file(r_npz_p)
+            for fam_m, m_sha in (("proposed_full", "1" * 64), ("proposed_match", "2" * 64)):
+                p_npz = mix_dir / f"pred_{fam_m}_fold0.npz"
+                IO.write_npz_atomic(p_npz, pred_phikon=fp_dummy, pred_inception=fi_dummy, p_pred=pr_dummy)
+                IO.write_json(
+                    mix_dir / f"test_scores_{fam_m}_fold0.json",
+                    {
+                        "schema": K.TEST_SCORE_SCHEMA,
+                        "fold": 0,
+                        "family": fam_m,
+                        "pred_npz": p_npz.name,
+                        "pred_npz_sha256": IO.sha256_file(p_npz),
+                        "real_npz": r_npz_n,
+                        "real_npz_sha256": r_npz_sha,
+                        "real_json": r_json_n,
+                        "real_json_sha256": r_json_sha,
+                        "bank_sha256": {"a": "1"},
+                        "metrics_sha256": m_sha,
+                        "p_pred": [1, 1, 2, 2],
+                        "p_real": [1, 1, 2, 2],
+                        "pred_records": [],
+                        "train_env": env,
+                    },
+                )
+            with self.assertRaises(K.EvalRefusedError):
+                CP.load_test_results(root / "mix_digest", IO.load_fold_info(folds_path))
+
     def test_metrics_digest_excludes_audit_and_critic_modules(self):
         pkg_dir = REPO_ROOT / "eval_pkg"
         hashed = []
@@ -930,10 +997,13 @@ class TestEvalSuite(unittest.TestCase):
         tho = torch.linspace(-1.0, 1.0, steps=2 * 3 * 64 * 64, dtype=torch.float32).view(2, 3, 64, 64)
         s_pos = MC.tho_source_repr(tho, sign=1.0)
         s_neg = MC.tho_source_repr(tho, sign=-1.0)
+        s_vec = MC.tho_source_repr(tho, sign=torch.tensor([1.0, -1.0], dtype=torch.float32))
         self.assertEqual(tuple(s_pos.shape), (2, 2, 64, 64))
         self.assertEqual(s_pos.dtype, torch.float32)
         self.assertTrue(bool(torch.isfinite(s_pos).all()))
         self.assertLess(float((s_pos + s_neg).abs().max().item()), 1e-6)
+        self.assertLess(float((s_vec[0] - s_pos[0]).abs().max().item()), 1e-6)
+        self.assertLess(float((s_vec[1] - s_neg[1]).abs().max().item()), 1e-6)
         blank_zero = MC.source_repr(torch.zeros((1, 1, 64, 64), dtype=torch.float32))
         self.assertEqual(float(blank_zero.abs().max().item()), 0.0)
         blank_mid = MC.source_repr(torch.full((1, 1, 64, 64), 0.5, dtype=torch.float32))
@@ -956,6 +1026,14 @@ class TestEvalSuite(unittest.TestCase):
             with torch.no_grad():
                 diff = float((critic(s_small, o_small) - loaded(s_small, o_small)).abs().max().item())
             self.assertEqual(diff, 0.0)
+
+            wrong_stage_p = Path(td) / "wrong_stage.pt"
+            torch.save(
+                {"critic": {k: v.detach().cpu() for k, v in critic.state_dict().items()}, "stage": "step2_start"},
+                str(wrong_stage_p),
+            )
+            with self.assertRaises(K.EvalRefusedError):
+                MC.load_match_critic(wrong_stage_p, torch.device("cpu"))
 
             bad_state = {k: v.clone() for k, v in critic.state_dict().items()}
             first_k = next(k for k, v in bad_state.items() if v.is_floating_point())
@@ -1012,10 +1090,44 @@ class TestEvalSuite(unittest.TestCase):
         ref_auc = float((ranks[y_ord == 1].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
         self.assertAlmostEqual(DA.weighted_auroc(s_rand, y_rand), ref_auc, places=12)
 
+        self.assertTrue(math.isnan(DA.weighted_auroc([0.1, 0.2], [0, 0])))
+        self.assertTrue(math.isnan(DA.weighted_auroc([0.1, 0.2], [1, 1])))
+        self.assertTrue(math.isnan(DA.weighted_average_precision([0.1, 0.2], [0, 0])))
+        self.assertTrue(math.isnan(DA.weighted_average_precision([0.1, 0.2], [1, 1])))
+        self.assertTrue(math.isnan(DA.weighted_auroc([0.1, 0.9], [0, 1], [0.0, 0.0])))
+        self.assertTrue(math.isnan(DA.weighted_average_precision([0.1, 0.9], [0, 1], [0.0, 0.0])))
+        self.assertTrue(math.isnan(DA.top_k_weighted_mean([0.1, 0.9], [0.0, 0.0])))
+        tau_z, fpr_z = DA.clean_fpr_threshold([0.1, 0.9], [0.0, 0.0])
+        self.assertTrue(math.isnan(tau_z) and math.isnan(fpr_z))
+        self.assertTrue(math.isnan(DA.weighted_fpr_at_threshold([0.1, 0.9], [0.0, 0.0], 0.5)))
+
+        with self.assertRaises(ValueError):
+            DA.weighted_auroc([0.1, float("nan")], [0, 1])
+        with self.assertRaises(ValueError):
+            DA.weighted_average_precision([0.1, float("inf")], [0, 1])
+        with self.assertRaises(ValueError):
+            DA.weighted_auroc([0.1, 0.5, 0.9], [0, 2, 1])
+        with self.assertRaises(ValueError):
+            DA.weighted_average_precision([0.1, 0.5, 0.9], [0, 2, 1])
+        with self.assertRaises(ValueError):
+            DA.top_k_weighted_mean([0.1, float("nan")], [1.0, 1.0])
+
+        clean_s = np.asarray([0.1, 0.2, 0.8, 0.9], dtype=np.float64)
+        clean_w = np.ones(4, dtype=np.float64)
+        clean_p = np.asarray([0, 0, 1, 1], dtype=np.int32)
+        sham_s = np.asarray([0.5, 0.5, 0.5, 0.5], dtype=np.float64)
+        bm2 = DA._make_boot_multiplicity(2, 20, np.random.default_rng(11))
+        med_tau, cf_clean, cf_sham, _ = DA._crossfit_sham_fpr(
+            clean_s, clean_w, clean_p, sham_s, clean_w, clean_p, 2, bm2, target_fpr=0.05
+        )
+        self.assertAlmostEqual(med_tau, 0.55, places=12)
+        self.assertAlmostEqual(cf_clean, 0.5, places=12)
+        self.assertAlmostEqual(cf_sham, 0.5, places=12)
+
     def test_audit_edits_mask_locality_and_shams(self):
         rng = np.random.default_rng(42)
         yy, xx = np.meshgrid(np.arange(64, dtype=np.float32), np.arange(64, dtype=np.float32), indexing="ij")
-        base = np.stack(
+        raw_base = np.stack(
             [
                 (128.0 + 90.0 * np.sin(0.35 * yy + 0.2 * xx)),
                 (128.0 + 90.0 * np.cos(0.25 * yy - 0.3 * xx)),
@@ -1023,31 +1135,49 @@ class TestEvalSuite(unittest.TestCase):
             ],
             axis=-1,
         )
-        img = np.clip(np.rint(base), 0.0, 255.0).astype(np.uint8)
-        donor = np.roll(img, shift=(17, 23), axis=(0, 1))
-        tissue = np.ones((64, 64), dtype=np.float32)
+        img = np.clip(np.rint(raw_base), 0.0, 255.0).astype(np.uint8)
+        base = DA.matched_identity_resample(img)
+        donor_base = DA.matched_identity_resample(np.roll(img, shift=(17, 23), axis=(0, 1)))
+        tissue = np.ones((64, 64), dtype=bool)
 
         for name in DA.EDIT_TYPES:
             fn = DA.EDIT_FUNCTIONS[name]
-            edited, alpha, support, labels = fn(img, rng, tissue_mask=tissue, sham=False)
-            self.assertEqual(edited.shape, img.shape)
+            edited, alpha, support, labels, valid = fn(
+                base, rng, tissue_mask=tissue, sham=False, already_resampled=True
+            )
+            self.assertEqual(edited.shape, base.shape)
             self.assertEqual(edited.dtype, np.uint8)
-            self.assertTrue(np.array_equal(edited[~support], img[~support]), f"{name} modified unmasked pixels")
-            self.assertFalse(np.array_equal(edited[support], img[support]), f"{name} did not change masked pixels")
+            self.assertTrue(np.array_equal(edited[~support], base[~support]), f"{name} modified unmasked pixels")
+            self.assertFalse(np.array_equal(edited[support], base[support]), f"{name} did not change masked pixels")
             self.assertGreater(int(labels.sum()), 0)
             self.assertLess(int(labels.sum()), labels.size)
             self.assertTrue(bool(np.all(alpha[~support] == 0.0)))
+            ca = DA._cell_mean(alpha)
+            partial = (ca > 0.001) & (ca < 0.999)
+            self.assertFalse(bool(np.any(valid[partial])), f"{name} failed to ignore partial cells")
 
-            sh_out, _, sh_sup, sh_lbl = fn(img, rng, tissue_mask=tissue, sham=True)
+            sh_out, _, sh_sup, sh_lbl, sh_val = fn(
+                base, rng, tissue_mask=tissue, sham=True, already_resampled=True
+            )
             self.assertEqual(int(sh_lbl.sum()), 0, f"{name} sham must have label 0")
-            self.assertTrue(np.array_equal(sh_out[~sh_sup], img[~sh_sup]))
-            self.assertTrue(np.array_equal(sh_out, img))
+            self.assertTrue(bool(np.all(sh_val)))
+            self.assertTrue(np.array_equal(sh_out[~sh_sup], base[~sh_sup]))
+            self.assertFalse(np.array_equal(sh_out[sh_sup], base[sh_sup]), f"{name} sham must be non-identity")
 
-        sp_out, _, sp_sup, sp_lbl = DA.apply_splice_patch(img, donor, rng, tissue_mask=tissue)
-        self.assertTrue(np.array_equal(sp_out[~sp_sup], img[~sp_sup]))
-        self.assertFalse(np.array_equal(sp_out[sp_sup], img[sp_sup]))
+        flat = np.full((64, 64, 3), 128, dtype=np.uint8)
+        f_out, _, _, f_lbl, f_val = DA.apply_elastic_warp(flat, rng, tissue_mask=tissue, sham=False, already_resampled=True)
+        self.assertEqual(int(f_lbl.sum()), 0)
+        self.assertTrue(math.isnan(DA.weighted_auroc(np.zeros_like(f_lbl, dtype=np.float64), f_lbl, f_val.astype(np.float64))))
+
+        sp_out, sp_alpha, sp_sup, sp_lbl, sp_val = DA.apply_splice_patch(
+            base, donor_base, rng, tissue_mask=tissue, already_resampled=True
+        )
+        self.assertTrue(np.array_equal(sp_out[~sp_sup], base[~sp_sup]))
+        self.assertFalse(np.array_equal(sp_out[sp_sup], base[sp_sup]))
         self.assertGreater(int(sp_lbl.sum()), 0)
         self.assertLess(int(sp_lbl.sum()), sp_lbl.size)
+        sp_ca = DA._cell_mean(sp_alpha)
+        self.assertFalse(bool(np.any(sp_val[(sp_ca > 0.001) & (sp_ca < 0.999)])))
 
         rendered = DA.render_source_variant(img, rng)
         self.assertEqual(rendered.shape, (64, 64))
@@ -1056,11 +1186,46 @@ class TestEvalSuite(unittest.TestCase):
         self.assertLessEqual(float(rendered.max()), 1.0)
         self.assertGreater(float(rendered.std()), 1e-4)
 
+    def test_audit_duplicates_overlap_and_nonfinite_logits(self):
+        rng = np.random.default_rng(7)
+        pids = [1, 1, 1, 2, 2, 3]
+        recs = [
+            {"patient_id": 1, "crop_sha256": "s0", "image_md5": "m1", "y0": 0, "x0": 0},
+            {"patient_id": 1, "crop_sha256": "s0", "image_md5": "m1", "y0": 0, "x0": 0},
+            {"patient_id": 1, "crop_sha256": "s2", "image_md5": "m1", "y0": 100, "x0": 100},
+            {"patient_id": 2, "crop_sha256": "s3", "image_md5": "m2", "y0": 0, "x0": 0},
+            {"patient_id": 2, "crop_sha256": "s4", "image_md5": "m2", "y0": 500, "x0": 500},
+            {"patient_id": 3, "crop_sha256": "s5", "image_md5": "m3", "y0": 0, "x0": 0},
+        ]
+        pairs, st = DA._same_patient_wrong_indices(pids, recs, crop_size=384, rng=rng)
+        self.assertEqual(pairs, [(3, 4), (4, 3)])
+        self.assertEqual(st["n_excluded_single_crop_patients"], 1)
+        self.assertEqual(st["n_excluded_duplicate_or_overlap_crops"], 3)
+        self.assertEqual(st["n_same_image_md5_fallbacks"], 2)
+
+        sp_pairs, sp_st = DA._choose_splice_donors(pids, recs, crop_size=384, rng=rng)
+        self.assertEqual(len(sp_pairs), 6)
+        for ti, dj in sp_pairs:
+            self.assertNotEqual(recs[ti]["crop_sha256"], recs[dj]["crop_sha256"])
+        self.assertEqual(sp_st["n_same_image_md5_fallbacks"], 2)
+        self.assertEqual(sp_st["n_cross_patient_donor_fallbacks"], 4)
+        self.assertEqual(sp_st["n_excluded_duplicate_crops"], 0)
+
+        class _NanCritic(torch.nn.Module):
+            def forward(self, s, o):
+                return torch.full((o.shape[0], 1, o.shape[2] // 8, o.shape[3] // 8), float("nan"), dtype=torch.float32)
+
+        src = np.zeros((2, 2, 32, 32), dtype=np.float32)
+        imgs = [np.zeros((32, 32, 3), dtype=np.uint8) for _ in range(2)]
+        with self.assertRaises(K.EvalRefusedError):
+            DA._score_critic_maps(_NanCritic(), src, imgs, torch.device("cpu"), bs=2)
+
     def test_audit_refuses_test_paths(self):
         for bad in (
             Path("/tmp/fold_0/10X_test"),
             Path("/tmp/fold_0/10X_test/nested"),
             Path("/tmp/fold_0/10x_test"),
+            Path("/tmp/fold_0/10X_test_backup"),
         ):
             with self.assertRaises(K.EvalRefusedError):
                 DA.refuse_test_bank_path(bad)
@@ -1068,27 +1233,35 @@ class TestEvalSuite(unittest.TestCase):
             root = Path(td)
             test_dir = root / "fold_0" / "10X_test"
             test_dir.mkdir(parents=True)
+            (test_dir / "test_tho.npy").write_bytes(b"x")
             link_dir = root / "val_alias"
             link_dir.symlink_to(test_dir)
             with self.assertRaises(K.EvalRefusedError):
                 DA.refuse_test_bank_path(link_dir)
-            buf_err = io.StringIO()
-            with contextlib.redirect_stderr(buf_err):
-                rc = DA.audit_critic_main(
-                    [
-                        "--critic",
-                        str(root / "c.pt"),
-                        "--generator",
-                        str(root / "g.pt"),
-                        "--bank",
-                        str(test_dir),
-                        "--out",
-                        str(root / "report.json"),
-                        "--allow-cpu",
-                    ]
-                )
-            self.assertEqual(rc, 2)
-            self.assertIn("10X_test", buf_err.getvalue())
+
+            rel_link = root / "fold_0" / "rel_alias"
+            rel_link.symlink_to(Path("10X_test"))
+            with self.assertRaises(K.EvalRefusedError):
+                DA.refuse_test_bank_path(rel_link)
+
+            fake_val = root / "fold_0" / "10X_full"
+            fake_val.mkdir(parents=True)
+            (fake_val / "val_tho.npy").symlink_to(test_dir / "test_tho.npy")
+            with self.assertRaises(K.EvalRefusedError):
+                DA.load_validation_bank(fake_val)
+
+            for bad_argv in (
+                ["--critic", str(root / "c.pt"), "--generator", str(root / "g.pt"), "--bank", str(test_dir), "--out", str(root / "r.json"), "--allow-cpu"],
+                ["--critic", str(root / "c.pt"), "--generator", str(root / "g.pt"), "--bank", str(fake_val), "--out", str(test_dir / "r.json"), "--allow-cpu"],
+                ["--critic", str(root / "c.pt"), "--generator", str(root / "g.pt"), "--bank", str(fake_val), "--out", str(root / "r.json"), "--allow-cpu", "--n-boot", "0"],
+                ["--critic", str(root / "c.pt"), "--generator", str(root / "g.pt"), "--bank", str(fake_val), "--out", str(root / "r.json"), "--allow-cpu", "--batch-size", "0"],
+                ["--critic", str(root / "c.pt"), "--generator", str(root / "g.pt"), "--bank", str(fake_val), "--out", str(root / "r.json"), "--allow-cpu", "--max-crops", "0"],
+            ):
+                buf_err = io.StringIO()
+                with contextlib.redirect_stderr(buf_err):
+                    rc = DA.audit_critic_main(bad_argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("REFUSED:", buf_err.getvalue())
 
     def test_audit_critic_end_to_end_cpu_synthetic(self):
         rng = np.random.default_rng(1234)
@@ -1112,7 +1285,13 @@ class TestEvalSuite(unittest.TestCase):
 
             torch.manual_seed(7)
             critic = MC.MatchCritic().eval()
-            gen = GEN.build_generator("proposed").eval()
+            gen = GEN.build_generator("proposed").train()
+            for mod in gen.modules():
+                if isinstance(mod, torch.nn.BatchNorm2d):
+                    mod.momentum = 1.0
+            with torch.no_grad():
+                _ = gen(torch.randn(2, 3, 64, 64, dtype=torch.float32))
+            gen = gen.eval()
             critic_p = root / "step3_match" / "critic_002000.pt"
             gen_p = root / "step3_match" / "gen_002000.pt"
             critic_p.parent.mkdir(parents=True)
@@ -1178,28 +1357,70 @@ class TestEvalSuite(unittest.TestCase):
                 self.assertLessEqual(entry["ci_low"], entry["ci_high"])
 
             he_blk = rep["real_he_edits"]
+            self.assertEqual(he_blk["headline_edits"], list(DA.HEADLINE_EDIT_TYPES))
+            self.assertEqual(he_blk["threshold_method"], "patient_leave_one_out_crossfit")
+            self.assertIn("blur_sensitivity_probe", he_blk)
             for name in DA.EDIT_TYPES:
                 row = he_blk["per_edit"][name]
                 for metric_key in ("cell_auroc", "cell_ap", "crop_auroc", "crop_ap", "sham_fpr_at_5pct_clean"):
                     _assert_unit_ci(row[metric_key])
             for key in ("mean_cell_auroc", "mean_cell_ap", "mean_crop_auroc", "mean_crop_ap", "sham_fpr_pooled_at_5pct_clean"):
                 _assert_unit_ci(he_blk[key])
+            expected_hl_mean = float(np.mean([he_blk["per_edit"][k]["cell_auroc"]["value"] for k in DA.HEADLINE_EDIT_TYPES]))
+            self.assertAlmostEqual(he_blk["mean_cell_auroc"]["value"], expected_hl_mean, places=12)
 
             tg_blk = rep["real_tho_generator"]
             self.assertEqual(tg_blk["same_patient_wrong_source"]["n_pairs"], 6)
+            self.assertIn("n_excluded_single_crop_patients", tg_blk["same_patient_wrong_source"])
+            self.assertIn("n_cross_patient_donor_fallbacks", tg_blk["splice_localisation"])
             for key in ("crop_auroc", "crop_ap", "cell_auroc", "cell_ap"):
                 _assert_unit_ci(tg_blk["same_patient_wrong_source"][key])
                 _assert_unit_ci(tg_blk["splice_localisation"][key])
 
             ua_blk = rep["unary_shortcut_audit"]
-            for key in ("mean_true_source_cell_auroc", "mean_other_patient_source_cell_auroc", "mean_blank_source_cell_auroc"):
+            for key in (
+                "mean_true_source_cell_auroc",
+                "mean_other_patient_source_cell_auroc",
+                "mean_blank_source_cell_auroc",
+                "mean_true_source_crop_auroc",
+                "mean_other_patient_source_crop_auroc",
+                "mean_blank_source_crop_auroc",
+            ):
                 _assert_unit_ci(ua_blk["real_he_edits"][key])
-            for key in ("mean_gap_vs_other_patient", "mean_gap_vs_blank"):
+            for key in (
+                "mean_gap_vs_other_patient",
+                "mean_gap_vs_blank",
+                "mean_crop_gap_vs_other_patient",
+                "mean_crop_gap_vs_blank",
+            ):
                 _assert_gap_ci(ua_blk["real_he_edits"][key])
-            for key in ("true_source_cell_auroc", "other_patient_source_cell_auroc", "blank_source_cell_auroc"):
+            for key in (
+                "true_source_cell_auroc",
+                "other_patient_source_cell_auroc",
+                "blank_source_cell_auroc",
+                "true_source_crop_auroc",
+                "other_patient_source_crop_auroc",
+                "blank_source_crop_auroc",
+            ):
                 _assert_unit_ci(ua_blk["generator_splice_localisation"][key])
-            for key in ("gap_vs_other_patient", "gap_vs_blank"):
+            for key in (
+                "gap_vs_other_patient",
+                "gap_vs_blank",
+                "crop_gap_vs_other_patient",
+                "crop_gap_vs_blank",
+            ):
                 _assert_gap_ci(ua_blk["generator_splice_localisation"][key])
+
+            sf_blk = rep["source_free_baseline"]
+            self.assertIn("Source-free baseline AUROC", buf_out.getvalue())
+            self.assertIn("Blur sensitivity probe", buf_out.getvalue())
+            for name in DA.EDIT_TYPES:
+                for fk in DA.SOURCE_FREE_FEATURES:
+                    self.assertTrue(0.0 <= sf_blk["real_he_edits"]["per_edit"][name][fk]["cell_auroc"] <= 1.0)
+                    self.assertTrue(0.0 <= sf_blk["real_he_edits"]["per_edit"][name][fk]["crop_auroc"] <= 1.0)
+            for fk in DA.SOURCE_FREE_FEATURES:
+                self.assertTrue(0.0 <= sf_blk["generator_splice_localisation"][fk]["cell_auroc"] <= 1.0)
+                self.assertTrue(0.0 <= sf_blk["generator_splice_localisation"][fk]["crop_auroc"] <= 1.0)
 
     def test_repo_cleanliness(self):
         py_files = sorted(REPO_ROOT.rglob("*.py"))

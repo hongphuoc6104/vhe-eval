@@ -63,7 +63,10 @@ def source_repr(intensity, sign=1.0):
     n2 = d2 / torch.sqrt(gaussian_blur((d2 * d2).contiguous(), 10.0).clamp(min=0.0) + eps)
     s = torch.cat([n1, n2], dim=1)
     if isinstance(sign, torch.Tensor):
-        s = s * sign.to(device=s.device, dtype=torch.float32)
+        sg = sign.to(device=s.device, dtype=torch.float32)
+        if sg.ndim == 1:
+            sg = sg.view(-1, 1, 1, 1)
+        s = s * sg
     elif float(sign) != 1.0:
         s = s * float(sign)
     return s.contiguous()
@@ -75,6 +78,9 @@ def tho_source_repr(x, sign=1.0):
 
 def load_match_critic(ckpt_path, device):
     raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
+    if isinstance(raw, dict) and "stage" in raw and raw["stage"] is not None:
+        if str(raw["stage"]) != "step3_match":
+            raise EvalRefusedError(f"unexpected critic checkpoint stage {raw['stage']!r} in {ckpt_path}")
     if isinstance(raw, dict) and "critic" in raw and isinstance(raw["critic"], dict):
         state = raw["critic"]
     elif isinstance(raw, dict):
