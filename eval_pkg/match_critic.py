@@ -1,8 +1,68 @@
+import numpy as np
 import torch
 import torch.nn as nn
 
 from eval_pkg.constants import EvalRefusedError
 from eval_pkg.metrics import gaussian_blur
+
+D4_NAMES = (
+    "rot0",
+    "rot90",
+    "rot180",
+    "rot270",
+    "flip_rot0",
+    "flip_rot90",
+    "flip_rot180",
+    "flip_rot270",
+)
+_D4_INDEX = {name: idx for idx, name in enumerate(D4_NAMES)}
+ALLOWED_CRITIC_STAGES = ("detector",)
+
+
+def _parse_d4_index(transform):
+    if isinstance(transform, str):
+        if transform not in _D4_INDEX:
+            raise ValueError(f"unknown D4 transform: {transform!r}")
+        return _D4_INDEX[transform]
+    if isinstance(transform, (int, np.integer)) and not isinstance(transform, bool):
+        idx = int(transform)
+        if 0 <= idx < 8:
+            return idx
+    raise ValueError(f"invalid D4 transform index: {transform!r}")
+
+
+def d4_apply(x, transform, dims=(-2, -1)):
+    idx = _parse_d4_index(transform)
+    flip = idx >= 4
+    k = idx % 4
+    d0, d1 = int(dims[0]), int(dims[1])
+    if isinstance(x, torch.Tensor):
+        out = x.flip(d1) if flip else x
+        if k:
+            out = torch.rot90(out, k, (d0, d1))
+        return out.contiguous()
+    arr = np.asarray(x)
+    out = np.flip(arr, axis=d1) if flip else arr
+    if k:
+        out = np.rot90(out, k=k, axes=(d0, d1))
+    return np.ascontiguousarray(out)
+
+
+def d4_inverse(x, transform, dims=(-2, -1)):
+    idx = _parse_d4_index(transform)
+    flip = idx >= 4
+    k = (-idx) % 4
+    d0, d1 = int(dims[0]), int(dims[1])
+    if isinstance(x, torch.Tensor):
+        out = torch.rot90(x, k, (d0, d1)) if k else x
+        if flip:
+            out = out.flip(d1)
+        return out.contiguous()
+    arr = np.asarray(x)
+    out = np.rot90(arr, k=k, axes=(d0, d1)) if k else arr
+    if flip:
+        out = np.flip(out, axis=d1)
+    return np.ascontiguousarray(out)
 
 
 def _make_encoder(cin):
@@ -79,7 +139,7 @@ def tho_source_repr(x, sign=1.0):
 def load_match_critic(ckpt_path, device):
     raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
     if isinstance(raw, dict) and "stage" in raw and raw["stage"] is not None:
-        if str(raw["stage"]) != "step3_match":
+        if str(raw["stage"]) not in ALLOWED_CRITIC_STAGES:
             raise EvalRefusedError(f"unexpected critic checkpoint stage {raw['stage']!r} in {ckpt_path}")
     if isinstance(raw, dict) and "critic" in raw and isinstance(raw["critic"], dict):
         state = raw["critic"]

@@ -19,7 +19,14 @@ from eval_pkg.io_utils import (
     utc_now,
     write_json,
 )
-from eval_pkg.match_critic import load_match_critic, source_repr, tho_source_repr
+from eval_pkg.match_critic import (
+    D4_NAMES,
+    d4_apply,
+    d4_inverse,
+    load_match_critic,
+    source_repr,
+    tho_source_repr,
+)
 from eval_pkg.metrics import run_generator_on_crops
 from eval_pkg.photometry import (
     compute_adaptive_tissue_glass_masks,
@@ -28,6 +35,7 @@ from eval_pkg.photometry import (
 )
 
 DETECTOR_AUDIT_SCHEMA = "detector_audit_v1"
+GENERATOR_ARCHS = ("proposed", "cut", "cyclegan", "gcgan")
 SCOPE_DISCLAIMER = (
     "This audit measures spatial correspondence sensitivity between source structure "
     "and H&E output, not biological correctness."
@@ -873,6 +881,48 @@ def _score_critic_maps(critic, sources_np, outputs_u8, device, bs=8, src_indices
     return np.concatenate(maps, axis=0)
 
 
+def _score_critic_maps_d4(critic, sources_np, outputs_u8, device, tid, bs=8):
+    maps = []
+    with torch.no_grad():
+        for i in range(0, len(outputs_u8), bs):
+            chunk = outputs_u8[i : i + bs]
+            o_t = d4_apply(_imgs_to_m11_tensor(chunk, device), tid)
+            s_t = torch.from_numpy(np.ascontiguousarray(sources_np[i : i + bs].astype(np.float32))).to(device)
+            s_t = d4_apply(s_t, tid)
+            logits = critic(s_t, o_t)[:, 0].float()
+            if not bool(torch.isfinite(logits).all()):
+                raise EvalRefusedError("MatchCritic produced non-finite logits")
+            maps.append(d4_inverse(logits, tid).cpu().numpy().astype(np.float64))
+    return np.concatenate(maps, axis=0)
+
+
+def weighted_pearson_corr(a, b, weights):
+    va = np.asarray(a, dtype=np.float64).ravel()
+    vb = np.asarray(b, dtype=np.float64).ravel()
+    vw = np.asarray(weights, dtype=np.float64).ravel()
+    if va.size != vb.size or va.size != vw.size:
+        raise ValueError("arrays and weights must have identical length")
+    keep = vw > 0.0
+    if int(keep.sum()) < 2:
+        return float("nan")
+    va = va[keep]
+    vb = vb[keep]
+    vw = vw[keep]
+    w_sum = float(vw.sum())
+    if w_sum <= 0.0:
+        return float("nan")
+    ma = float(np.sum(vw * va) / w_sum)
+    mb = float(np.sum(vw * vb) / w_sum)
+    da = va - ma
+    db = vb - mb
+    var_a = float(np.sum(vw * da * da))
+    var_b = float(np.sum(vw * db * db))
+    if var_a <= 1e-18 or var_b <= 1e-18:
+        return float("nan")
+    cov = float(np.sum(vw * da * db))
+    return float(np.clip(cov / math.sqrt(var_a * var_b), -1.0, 1.0))
+
+
 def _crop_scores_from_maps(logit_maps, cell_weights, frac=TOP_K_FRAC):
     return np.asarray(
         [top_k_weighted_mean(logit_maps[i], cell_weights[i], frac=frac) for i in range(len(logit_maps))],
@@ -1143,6 +1193,20 @@ def format_audit_table(report):
     for name in EDIT_TYPES:
         lines.append(f"  {name:<22} {_fmt_sf_pair(sf['real_he_edits']['per_edit'][name])}")
     lines.append(f"  {'splice_localisation':<22} {_fmt_sf_pair(sf['generator_splice_localisation'])}")
+    rot = report.get("rotation")
+    if isinstance(rot, dict) and isinstance(rot.get("per_edit"), dict):
+        lines.append("")
+        lines.append("Rotation audit (D4, 8 orientations, headline H&E edits):")
+        lines.append(f"  {'Edit':<22} {'Min AUROC':<12} {'Spread':<12} {'Mean Map r':<12}")
+        for name in HEADLINE_EDIT_TYPES:
+            r_row = rot["per_edit"].get(name) or {}
+            mn = r_row.get("min_cell_auroc")
+            sp = r_row.get("spread_cell_auroc")
+            mc = r_row.get("mean_map_corr")
+            mns = f"{mn:.4f}" if mn is not None else "n/a"
+            sps = f"{sp:.4f}" if sp is not None else "n/a"
+            mcs = f"{mc:.4f}" if mc is not None else "n/a"
+            lines.append(f"  {name:<22} {mns:<12} {sps:<12} {mcs:<12}")
     return "\n".join(lines)
 
 
@@ -1167,6 +1231,7 @@ def run_detector_audit(
     seed=SEED,
     n_boot=500,
     batch_size=8,
+    arch="proposed",
 ):
     if int(n_boot) < 1:
         raise EvalRefusedError("n_boot must be >= 1")
@@ -1174,10 +1239,13 @@ def run_detector_audit(
         raise EvalRefusedError("batch_size must be >= 1")
     if max_crops is not None and int(max_crops) < 1:
         raise EvalRefusedError("max_crops must be >= 1")
+    arch_key = str(arch).lower()
+    if arch_key not in GENERATOR_ARCHS:
+        raise EvalRefusedError(f"unsupported generator architecture: {arch}")
     refuse_test_bank_path(bank_dir)
     bank = load_validation_bank(bank_dir, max_crops=max_crops, seed=seed)
     critic = load_match_critic(critic_path, device)
-    generator = load_generator("proposed", generator_path, device)
+    generator = load_generator(arch_key, generator_path, device)
 
     he_imgs = bank.pop("he")
     he_pids = bank.pop("he_pids")
@@ -1218,6 +1286,7 @@ def run_detector_audit(
     per_edit_report = {}
     unary_he_per_edit = {}
     sf_he_per_edit = {}
+    rotation_per_edit = {}
     hl_cell_auroc_pts, hl_cell_auroc_bts = [], []
     hl_cell_ap_pts, hl_cell_ap_bts = [], []
     hl_crop_auroc_pts, hl_crop_auroc_bts = [], []
@@ -1258,6 +1327,35 @@ def run_detector_audit(
             critic, he_src_true, edited_imgs, device, bs=batch_size, src_indices=he_other_idx
         )
         ed_maps_blank = _score_critic_maps(critic, None, edited_imgs, device, bs=batch_size, blank_source=True)
+        if edit_name in HEADLINE_EDIT_TYPES:
+            auroc_by_ori = {}
+            corr_by_ori = {}
+            for tid, ori_name in enumerate(D4_NAMES):
+                rot_maps = (
+                    ed_maps
+                    if tid == 0
+                    else _score_critic_maps_d4(critic, he_src_true, edited_imgs, device, tid, bs=batch_size)
+                )
+                auroc_by_ori[ori_name] = _clean_float(weighted_auroc(rot_maps, lbl_arr, eff_cell_w))
+                crop_corrs = [
+                    weighted_pearson_corr(rot_maps[ci], ed_maps[ci], he_cell_w[ci]) for ci in range(n_he)
+                ]
+                fin_corrs = [c for c in crop_corrs if math.isfinite(c)]
+                corr_by_ori[ori_name] = _clean_float(float(np.mean(fin_corrs))) if fin_corrs else None
+            fin_aucs = [v for v in auroc_by_ori.values() if v is not None]
+            min_auc = min(fin_aucs) if fin_aucs else None
+            max_auc = max(fin_aucs) if fin_aucs else None
+            spread_auc = (max_auc - min_auc) if (min_auc is not None and max_auc is not None) else None
+            non_id_corrs = [corr_by_ori[k] for k in D4_NAMES[1:] if corr_by_ori[k] is not None]
+            mean_corr = float(np.mean(non_id_corrs)) if non_id_corrs else None
+            rotation_per_edit[edit_name] = {
+                "cell_auroc_per_orientation": auroc_by_ori,
+                "min_cell_auroc": _clean_float(min_auc),
+                "max_cell_auroc": _clean_float(max_auc),
+                "spread_cell_auroc": _clean_float(spread_auc),
+                "map_corr_per_orientation": corr_by_ori,
+                "mean_map_corr": _clean_float(mean_corr),
+            }
         del edited_imgs
 
         cell_auroc_pt, cell_auroc_bt = _bootstrap_auroc(
@@ -1659,13 +1757,18 @@ def run_detector_audit(
     elif device.type == "mps":
         torch.mps.empty_cache()
 
+    rot_mins = [rotation_per_edit[k]["min_cell_auroc"] for k in HEADLINE_EDIT_TYPES if rotation_per_edit[k]["min_cell_auroc"] is not None]
+    rot_spreads = [rotation_per_edit[k]["spread_cell_auroc"] for k in HEADLINE_EDIT_TYPES if rotation_per_edit[k]["spread_cell_auroc"] is not None]
+    rot_corrs = [rotation_per_edit[k]["mean_map_corr"] for k in HEADLINE_EDIT_TYPES if rotation_per_edit[k]["mean_map_corr"] is not None]
+
     return {
         "schema": DETECTOR_AUDIT_SCHEMA,
         "scope_disclaimer": SCOPE_DISCLAIMER,
-        "bank_dir": str(Path(bank_dir)),
-        "critic_path": str(Path(critic_path)),
+        "arch": arch_key,
+        "bank_dir": Path(bank_dir).name,
+        "critic_path": Path(critic_path).name,
         "critic_sha256": sha256_file(critic_path),
-        "generator_path": str(Path(generator_path)),
+        "generator_path": Path(generator_path).name,
         "generator_sha256": sha256_file(generator_path),
         "device": device_label(device),
         "seed": int(seed),
@@ -1731,6 +1834,13 @@ def run_detector_audit(
             },
             "generator_splice_localisation": sf_splice,
         },
+        "rotation": {
+            "orientations": list(D4_NAMES),
+            "per_edit": rotation_per_edit,
+            "min_cell_auroc": _clean_float(min(rot_mins)) if rot_mins else None,
+            "max_spread_cell_auroc": _clean_float(max(rot_spreads)) if rot_spreads else None,
+            "mean_map_corr": _clean_float(float(np.mean(rot_corrs))) if rot_corrs else None,
+        },
         "created_utc": utc_now(),
     }
 
@@ -1739,6 +1849,7 @@ def audit_critic_main(argv=None):
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--critic", required=True)
     ap.add_argument("--generator", required=True)
+    ap.add_argument("--arch", default="proposed", choices=GENERATOR_ARCHS)
     ap.add_argument("--bank", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="auto")
@@ -1767,6 +1878,7 @@ def audit_critic_main(argv=None):
             seed=args.seed,
             n_boot=args.n_boot,
             batch_size=args.batch_size,
+            arch=args.arch,
         )
         write_json(args.out, report)
         print(format_audit_table(report))

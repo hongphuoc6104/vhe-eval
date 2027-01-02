@@ -478,12 +478,6 @@ def verify_run_provenance(
     for rel, step_kind in ckpt_map.items():
         cp = rdir / rel
         if not cp.is_file():
-            if family == "proposed_match":
-                raise EvalRefusedError(
-                    f"missing expected checkpoint: {family} fold {fold} {rel} "
-                    f"(run {rdir} has no step3_match output from an older or incomplete vhe-proposed run; "
-                    f"finish step3_match training or pass --families without proposed_match)"
-                )
             raise EvalRefusedError(f"missing expected checkpoint: {family} fold {fold} {rel}")
         ckpts.append(
             {

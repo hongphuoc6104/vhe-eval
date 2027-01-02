@@ -5,6 +5,7 @@ runs/
 logs/
 weights/
 results/
+detector_results/
 *.pt
 *.pth
 *.safetensors
